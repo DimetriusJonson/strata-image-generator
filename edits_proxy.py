@@ -1,4 +1,11 @@
 #!/usr/bin/env python3
+"""Прокси для endpoint /v1/images/edits с сохранением метаданных на диск.
+
+Скрипт служит для проксирования endpoint /v1/images/edits в Strata
+upstream: сохраняет метаданные изображения (путь к файлу, флаг,
+strength) в /tmp/strata_edit_meta.json, которые потом используются
+вторым скриптом (sd-cli-wrapper.py) при запуске sd-cli.
+"""
 import asyncio
 import base64
 import json
