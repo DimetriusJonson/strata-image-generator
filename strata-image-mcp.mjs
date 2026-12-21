@@ -1,3 +1,14 @@
+/**
+ * MCP-сервер Strata (strata-image).
+ *
+ * Это MCP-сервер (stdio, JSON-RPC), который добавляет инструменты для
+ * генерации и редактирования изображений через локальный Strata API
+ * (модель qwen-image-2.1-turbo):
+ *   - generate_strata_image — генерация изображения по промпту;
+ *   - edit_strata_image — редактирование изображения с диска
+ *     (обращается к /v1/images/edits, т.е. через edits_proxy.py).
+ * Результаты сохраняются на диск в указанном пути.
+ */
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
