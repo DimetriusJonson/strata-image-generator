@@ -2,9 +2,11 @@
 """Прокси для endpoint /v1/images/edits с сохранением метаданных на диск.
 
 Скрипт служит для проксирования endpoint /v1/images/edits в Strata
-upstream: сохраняет метаданные изображения (путь к файлу, флаг,
+upstream: сохраняет метаданные изображений (пути к файлам, флаг,
 strength) в /tmp/strata_edit_meta.json, которые потом используются
 вторым скриптом (sd-cli-wrapper.py) при запуске sd-cli.
+Поддерживает несколько изображений: в JSON — список в поле `image`,
+в multipart — повторные поля `image` (-F image=@a.png -F image=@b.png).
 """
 import asyncio
 import base64
@@ -51,9 +53,9 @@ async def image_edits(request: Request):
         if isinstance(image_field, list):
             if not image_field:
                 raise HTTPException(status_code=400, detail="Empty 'image' list")
-            image_bytes = decode_base64_image(image_field[0])
+            image_bytes_list = [decode_base64_image(item) for item in image_field]
         elif isinstance(image_field, str) and image_field:
-            image_bytes = decode_base64_image(image_field)
+            image_bytes_list = [decode_base64_image(image_field)]
         else:
             raise HTTPException(status_code=400, detail="Missing 'image' field")
     else:
@@ -64,10 +66,10 @@ async def image_edits(request: Request):
         size = form.get("size", "512x512")
         response_format = form.get("response_format", "b64_json")
         strength = form.get("strength")
-        upload = form.get("image")
-        if not upload:
+        uploads = form.getlist("image")
+        if not uploads:
             raise HTTPException(status_code=400, detail="Missing 'image' file in form")
-        image_bytes = await upload.read()
+        image_bytes_list = [await upload.read() for upload in uploads]
 
     headers = {"Content-Type": "application/json"}
     auth = request.headers.get("authorization")
@@ -84,12 +86,16 @@ async def image_edits(request: Request):
 
     async with edit_lock:
         with tempfile.TemporaryDirectory(prefix="strata_edit_") as tmpdir:
-            img_path = os.path.join(tmpdir, "input.png")
-            with open(img_path, "wb") as f:
-                f.write(image_bytes)
+            img_paths = []
+            for i, image_bytes in enumerate(image_bytes_list):
+                img_path = os.path.join(tmpdir, f"input_{i}.png")
+                with open(img_path, "wb") as f:
+                    f.write(image_bytes)
+                img_paths.append(img_path)
 
             meta = {
-                "image_path": img_path,
+                "image_paths": img_paths,
+                "image_path": img_paths[0],  # для обратной совместимости
                 "img_flag": DEFAULT_IMG_FLAG,
                 "strength": strength,
             }
