@@ -32,7 +32,8 @@ curl --request POST \
 - `sd-cli-wrapper.py` вызывает жёстко зашитый `REAL_SD_CLI = /home/shtirliz/Strata/terminal/engine-image/sd-cli` и подставляет `LD_LIBRARY_PATH=/usr/lib64:/usr/lib`.
 - Флаг изображения задаётся `DEFAULT_IMG_FLAG = "-r"` в `edits_proxy.py` (для других моделей sd.cpp может понадобиться `-i`/`--init-img`; `strength` пробрасывается только с `-i`/`--init-img`).
 - Правки изображений сериализованы через `edit_lock` — одновременно выполняется только один edit (это осознанно, не «баг»).
-- Proxy удаляет meta-файл в `finally` после ответа upstream, поэтому параллельный запуск нескольких edits без логажа ломает передачу meta-файла.
+- Входные изображения лежат в постоянном staging-каталоге `/tmp/strata_edits_staging/<uuid>/` и **не** удаляются после ответа upstream: Strata может обрабатывать задачи асинхронно (job-очередь), и wrapper запускается уже после ответа прокси. Meta-файл и потреблённые изображения удаляет `sd-cli-wrapper.py` (мета — при чтении, картинки и их каталог — после завершения `sd-cli`); протухшие staging-каталоги (старше часа) чистятся при старте прокси (`STAGING_TTL_SECONDS`).
+- Proxy пробрасывает в generations-payload поле `seed` (если передано) и принимает JSON даже без заголовка `Content-Type: application/json` (по сигнатуре тела).
 
 ## Запуск
 

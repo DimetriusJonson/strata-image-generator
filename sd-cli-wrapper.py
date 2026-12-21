@@ -5,7 +5,9 @@
 изображения, Strata-движок вызывает этот скрипт вместо настоящего
 sd-cli. Обертка подхватывает метаданные изображений из
 /tmp/strata_edit_meta.json (пути к файлам, флаг, strength), добавляет
-их к аргументам (-r first.png -r second.png) и запускает реальный sd-cli.
+их к аргументам (-r first.png -r second.png) и запускает реальный
+sd-cli. Метафайл удаляет при чтении, а потреблённые изображения и их
+staging-каталог — после завершения sd-cli.
 """
 import os
 import sys
@@ -30,6 +32,7 @@ log = logging.getLogger("sd-cli-wrapper")
 
 def main():
     args = sys.argv[1:]
+    consumed_paths = []
 
     if os.path.exists(EDIT_META_PATH):
         log.info("Найден метафайл: %s", EDIT_META_PATH)
@@ -52,8 +55,14 @@ def main():
         # Обычно это "-r" (reference image для Qwen-Image-Edit) или "-i" / "--init-img"
         img_flag = meta.get("img_flag", "-r")
 
+        missing_paths = [p for p in img_paths if p and not os.path.exists(p)]
+        if missing_paths:
+            log.warning("Пути к изображениям не существуют (удалены до вызова?): %s",
+                        missing_paths)
+
         existing_paths = [p for p in img_paths if p and os.path.exists(p)]
         if existing_paths:
+            consumed_paths = list(existing_paths)
             log.info("Изображения: flag=%s paths=%s strength=%s",
                      img_flag, existing_paths, meta.get("strength"))
             for img_path in existing_paths:
@@ -74,6 +83,19 @@ def main():
 
     proc = subprocess.run(cmd, env=env)
     log.info("Завершение: код возврата %d", proc.returncode)
+
+    # Удаляем потреблённые изображения и их staging-каталог.
+    for img_path in consumed_paths:
+        try:
+            os.remove(img_path)
+        except OSError:
+            pass
+    if consumed_paths:
+        try:
+            os.rmdir(os.path.dirname(consumed_paths[0]))
+        except OSError:
+            pass
+
     sys.exit(proc.returncode)
 
 
