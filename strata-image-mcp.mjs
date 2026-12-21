@@ -5,8 +5,10 @@
  * генерации и редактирования изображений через локальный Strata API
  * (модель qwen-image-2.1-turbo):
  *   - generate_strata_image — генерация изображения по промпту;
- *   - edit_strata_image — редактирование изображения с диска
- *     (обращается к /v1/images/edits, т.е. через edits_proxy.py).
+ *   - edit_strata_image — редактирование одного или нескольких
+ *     изображений с диска (image_path — строка или массив путей,
+ *     максимум 10; обращается к /v1/images/edits, т.е. через
+ *     edits_proxy.py).
  * Результаты сохраняются на диск в указанном пути.
  */
 import fs from "node:fs";
@@ -158,7 +160,7 @@ rl.on("line", async (line) => {
       result: {
         protocolVersion: "2024-11-05",
         capabilities: { tools: {} },
-        serverInfo: { name: "strata-image", version: "1.1.1" }
+        serverInfo: { name: "strata-image", version: "1.2.0" }
       }
     });
   }
@@ -186,11 +188,17 @@ rl.on("line", async (line) => {
           },
           {
             name: "edit_strata_image",
-            description: "Edit an existing image on disk using local Strata qwen-image-2.1-turbo and save the result to disk.",
+            description: "Edit one or more existing images on disk using local Strata qwen-image-2.1-turbo and save the result to disk. Pass an array of paths (up to 10) to edit multiple images at once.",
             inputSchema: {
               type: "object",
               properties: {
-                image_path: { type: "string", description: "Path to the source image on disk." },
+                image_path: {
+                  description: "Path to the source image on disk, or an array of paths (max 10) for multiple images.",
+                  oneOf: [
+                    { type: "string" },
+                    { type: "array", items: { type: "string" }, maxItems: 10 }
+                  ]
+                },
                 prompt: { type: "string", description: "Editing instructions." },
                 path: { type: "string", description: "Destination path for the edited image." },
                 size: SIZE_PROPERTY,
@@ -234,15 +242,26 @@ rl.on("line", async (line) => {
         const { image_path: imagePath, prompt, path: outPath, size = "1024x1024", steps, seed } = req.params.arguments || {};
         validateSize(size);
 
-        const resolvedInputPath = path.resolve(imagePath);
-        const fileBuffer = await fsp.readFile(resolvedInputPath);
-        const mimeType = getMimeType(resolvedInputPath);
-        const dataUri = `data:${mimeType};base64,${fileBuffer.toString("base64")}`;
+        const inputPaths = Array.isArray(imagePath) ? imagePath : [imagePath];
+        if (!inputPaths.length || inputPaths.some((p) => typeof p !== "string" || !p)) {
+          throw new Error("Missing or empty 'image_path' argument");
+        }
+        if (inputPaths.length > 10) {
+          throw new Error("Too many images: at most 10");
+        }
+
+        const dataUris = [];
+        for (const inputPath of inputPaths) {
+          const resolvedInputPath = path.resolve(inputPath);
+          const fileBuffer = await fsp.readFile(resolvedInputPath);
+          const mimeType = getMimeType(resolvedInputPath);
+          dataUris.push(`data:${mimeType};base64,${fileBuffer.toString("base64")}`);
+        }
 
         const url = `${EDIT_BASE_URL}/images/edits`;
         const payload = {
           model: "qwen-image-2.1-turbo",
-          image: dataUri,
+          image: dataUris,
           prompt,
           n: 1,
           size,
