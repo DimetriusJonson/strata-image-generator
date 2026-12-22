@@ -13,6 +13,8 @@
  */
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import http from "node:http";
+import https from "node:https";
 import path from "node:path";
 import readline from "node:readline";
 
@@ -73,6 +75,61 @@ function validateSize(size) {
   }
 }
 
+// Суммарное ожидание ответа Strata — 15 минут (не больше таймаута прокси
+// до upstream: httpx 900s в edits_proxy.py).
+// Реализовано на node:http, а не на fetch(): fetch в Node построен на
+// undici, у которого есть собственные headersTimeout/bodyTimeout (по
+// умолчанию 300s каждый), не настраиваемые через опции fetch() — из-за
+// них долгие генерации обрывались с UND_ERR_HEADERS_TIMEOUT раньше,
+// чем срабатывал AbortSignal.timeout. У node:http встроенных таймаутов
+// нет, поэтому собственный дедлайн задаётся здесь.
+const REQUEST_TIMEOUT_MS = 900_000;
+
+function postJson(url, payload) {
+  return new Promise((resolve, reject) => {
+    const target = new URL(url);
+    const body = Buffer.from(JSON.stringify(payload), "utf8");
+    const transport = target.protocol === "https:" ? https : http;
+    let settled = false;
+    let timer;
+    const finish = (fn, arg) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(arg);
+    };
+    const req = transport.request(
+      target,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": body.length,
+          ...(API_KEY ? { Authorization: `Bearer ${API_KEY}` } : {})
+        }
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () =>
+          finish(resolve, {
+            status: res.statusCode,
+            text: Buffer.concat(chunks).toString("utf8")
+          })
+        );
+        res.on("error", (err) => finish(reject, err));
+      }
+    );
+    timer = setTimeout(() => {
+      const err = new Error(`Strata request timed out after ${REQUEST_TIMEOUT_MS} ms`);
+      err.code = "ETIMEDOUT";
+      req.destroy(err);
+    }, REQUEST_TIMEOUT_MS);
+    req.on("error", (err) => finish(reject, err));
+    req.end(body);
+  });
+}
+
 async function callStrataImageApi(url, payload, outPath) {
   const start = Date.now();
   const logPayload = payload.image
@@ -81,17 +138,8 @@ async function callStrataImageApi(url, payload, outPath) {
 
   log("info", "Sending HTTP request to Strata", { url, payload: logPayload });
 
-  const res = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(API_KEY ? { Authorization: `Bearer ${API_KEY}` } : {})
-    },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(600_000)
-  });
-
-  const rawText = await res.text();
+  const res = await postJson(url, payload);
+  const rawText = res.text;
   const durationMs = Date.now() - start;
 
   let data = null;
@@ -103,7 +151,8 @@ async function callStrataImageApi(url, payload, outPath) {
   }
 
   const apiErr = extractApiError(data);
-  if (!res.ok || apiErr) {
+  const ok = res.status >= 200 && res.status < 300;
+  if (!ok || apiErr) {
     log("error", "Strata API error", { status: res.status, durationMs, error: apiErr, raw: data });
     throw new Error(`Strata error (HTTP ${res.status}): ${apiErr || rawText.slice(0, 500)}`);
   }
