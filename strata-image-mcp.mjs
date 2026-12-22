@@ -130,10 +130,26 @@ function postJson(url, payload) {
   });
 }
 
+// В логах не показываем base64 целиком: только начало данных и размер в байтах.
+const B64_LOG_HEAD_CHARS = 8;
+
+function summarizeBase64Image(value) {
+  if (typeof value !== "string") return value;
+  const commaIdx = value.indexOf(",");
+  const header = commaIdx >= 0 ? value.slice(0, commaIdx + 1) : "";
+  const b64 = commaIdx >= 0 ? value.slice(commaIdx + 1) : value;
+  const bytes = Buffer.from(b64, "base64").length;
+  return `${header}${b64.slice(0, B64_LOG_HEAD_CHARS)}... (${bytes} bytes)`;
+}
+
+function summarizeImagePayload(image) {
+  return Array.isArray(image) ? image.map(summarizeBase64Image) : summarizeBase64Image(image);
+}
+
 async function callStrataImageApi(url, payload, outPath) {
   const start = Date.now();
   const logPayload = payload.image
-    ? { ...payload, image: `${payload.image.slice(0, 48)}...[len=${payload.image.length}]` }
+    ? { ...payload, image: summarizeImagePayload(payload.image) }
     : payload;
 
   log("info", "Sending HTTP request to Strata", { url, payload: logPayload });
