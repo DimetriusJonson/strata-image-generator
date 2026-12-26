@@ -7,6 +7,7 @@ import gc
 import io
 import subprocess
 import threading
+import time
 import uuid
 from typing import Optional
 
@@ -22,12 +23,24 @@ MODEL_ID = "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 OUTPUT_DIR = os.path.join(BASE_DIR, "outputs")
 ENHANCE_SCRIPT = os.path.join(BASE_DIR, "enhance.sh")
+FILE_TTL_SECONDS = 24 * 3600  # Хранить файлы в outputs/ не дольше 24 часов
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 app = FastAPI(title="Local Wan 2.2 I2V Server")
 
 pipe: Optional[WanImageToVideoPipeline] = None
 gpu_lock = threading.Lock()
+
+
+def cleanup_old_outputs() -> None:
+    now = time.time()
+    for name in os.listdir(OUTPUT_DIR):
+        path = os.path.join(OUTPUT_DIR, name)
+        try:
+            if os.path.isfile(path) and (now - os.path.getmtime(path)) > FILE_TTL_SECONDS:
+                os.remove(path)
+        except OSError:
+            pass
 
 
 def get_pipeline() -> WanImageToVideoPipeline:
@@ -51,7 +64,7 @@ def round_to_16(val: int) -> int:
 
 @app.post("/animate")
 def animate_image(
-    enhance: bool = False,  # Query-параметр в URL: /animate?enhance=true
+    enhance: bool = False,
     image: Optional[UploadFile] = File(None),
     image_path: Optional[str] = Form(None),
     prompt: str = Form("Smooth natural motion, cinematic lighting, high detail"),
@@ -86,6 +99,7 @@ def animate_image(
         raise HTTPException(status_code=429, detail="GPU занят текущей генерацией видео")
 
     try:
+        cleanup_old_outputs()
         torch.cuda.empty_cache()
         model = get_pipeline()
         generator = None
@@ -129,6 +143,11 @@ def animate_image(
                     status_code=500,
                     detail=f"Ошибка enhance.sh: {e.stderr or e.stdout}",
                 )
+            finally:
+                # Удаляем исходный неулучшенный дубликат
+                if os.path.exists(raw_path):
+                    os.remove(raw_path)
+
             return FileResponse(final_path, media_type="video/mp4", filename=final_name)
 
         return FileResponse(raw_path, media_type="video/mp4", filename=raw_name)
