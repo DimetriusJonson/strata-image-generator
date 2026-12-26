@@ -1,0 +1,139 @@
+import os
+
+# Настраиваем аллокатор PyTorch до импорта torch, чтобы избежать фрагментации
+os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+
+import gc
+import io
+import threading
+import uuid
+from typing import Optional
+
+import torch
+import uvicorn
+from diffusers import WanImageToVideoPipeline
+from diffusers.utils import export_to_video, load_image
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+from PIL import Image
+
+MODEL_ID = "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+OUTPUT_DIR = os.path.abspath("./outputs")
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+app = FastAPI(title="Local Wan 2.2 I2V Server")
+
+pipe: Optional[WanImageToVideoPipeline] = None
+gpu_lock = threading.Lock()
+
+
+def get_pipeline() -> WanImageToVideoPipeline:
+    global pipe
+    if pipe is None:
+        loaded = WanImageToVideoPipeline.from_pretrained(
+            MODEL_ID,
+            torch_dtype=torch.bfloat16,
+        )
+        # Послойный оффлоад держит пиковое потребление VRAM в пределах 3-4 ГБ
+        loaded.enable_sequential_cpu_offload()
+        loaded.vae.enable_tiling()
+        loaded.vae.enable_slicing()
+        pipe = loaded
+    return pipe
+
+
+def round_to_16(val: int) -> int:
+    return max(16, (val // 16) * 16)
+
+
+@app.post("/animate")
+def animate_image(
+    image: Optional[UploadFile] = File(None),
+    image_path: Optional[str] = Form(None),
+    prompt: str = Form("Smooth natural motion, cinematic lighting, high detail"),
+    negative_prompt: str = Form("blurry, distorted, morphing, low quality, artifacts, static"),
+    width: int = Form(832),
+    height: int = Form(480),
+    num_frames: int = Form(49),
+    steps: int = Form(25),
+    guidance_scale: float = Form(5.0),
+    fps: int = Form(16),
+    seed: int = Form(-1),
+):
+    if image is None and not image_path:
+        raise HTTPException(status_code=400, detail="Передайте файл image или путь image_path")
+
+    if image is not None:
+        raw_bytes = image.file.read()
+        pil_img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+    else:
+        if not os.path.exists(image_path):
+            raise HTTPException(status_code=404, detail=f"Файл не найден: {image_path}")
+        pil_img = load_image(image_path).convert("RGB")
+
+    w = round_to_16(width)
+    h = round_to_16(height)
+    pil_img = pil_img.resize((w, h), Image.Resampling.LANCZOS)
+
+    if not gpu_lock.acquire(blocking=False):
+        raise HTTPException(status_code=429, detail="GPU занят текущей генерацией видео")
+
+    try:
+        torch.cuda.empty_cache()
+        model = get_pipeline()
+        generator = None
+        if seed >= 0:
+            generator = torch.Generator(device="cpu").manual_seed(seed)
+
+        with torch.inference_mode():
+            frames = model(
+                image=pil_img,
+                prompt=prompt,
+                negative_prompt=negative_prompt,
+                height=h,
+                width=w,
+                num_frames=num_frames,
+                num_inference_steps=steps,
+                guidance_scale=guidance_scale,
+                generator=generator,
+            ).frames[0]
+
+        out_name = f"{uuid.uuid4().hex}.mp4"
+        out_path = os.path.join(OUTPUT_DIR, out_name)
+        export_to_video(frames, out_path, fps=fps)
+
+        gc.collect()
+        torch.cuda.empty_cache()
+        return FileResponse(out_path, media_type="video/mp4", filename=out_name)
+
+    except Exception as exc:
+        gc.collect()
+        torch.cuda.empty_cache()
+        raise HTTPException(status_code=500, detail=str(exc))
+    finally:
+        gpu_lock.release()
+
+
+@app.post("/unload")
+def unload_model():
+    global pipe
+    with gpu_lock:
+        if pipe is not None:
+            del pipe
+            pipe = None
+            gc.collect()
+            torch.cuda.empty_cache()
+    return JSONResponse({"status": "unloaded"})
+
+
+@app.get("/health")
+def health():
+    return {
+        "status": "ok",
+        "model_loaded": pipe is not None,
+        "busy": gpu_lock.locked(),
+    }
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=8096)
