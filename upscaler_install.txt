@@ -1,0 +1,18 @@
+sudo apt update && sudo apt install -y unzip wget ffmpeg
+mkdir -p tools && cd tools
+
+# 1. RealESRGAN (ncnn-vulkan)
+wget -q https://github.com/nihui/realsr-ncnn-vulkan/releases/download/20220728/realsr-ncnn-vulkan-20220728-ubuntu.zip
+unzip -q realsr-ncnn-vulkan-20220728-ubuntu.zip -d realesrgan
+chmod +x realesrgan/realsr-ncnn-vulkan-20220728-ubuntu/realsr-ncnn-vulkan
+mv realesrgan/realsr-ncnn-vulkan-20220728-ubuntu/* realesrgan/
+rmdir realesrgan/realsr-ncnn-vulkan-20220728-ubuntu/
+
+# 2. RIFE (ncnn-vulkan)
+wget -q https://github.com/nihui/rife-ncnn-vulkan/releases/download/20221029/rife-ncnn-vulkan-20221029-ubuntu.zip
+unzip -q rife-ncnn-vulkan-20221029-ubuntu.zip
+mv rife-ncnn-vulkan-20221029-ubuntu rife
+chmod +x rife/rife-ncnn-vulkan
+
+# Удаляем архивы
+rm -f *.zip

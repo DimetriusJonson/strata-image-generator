@@ -5,6 +5,7 @@ os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 
 import gc
 import io
+import subprocess
 import threading
 import uuid
 from typing import Optional
@@ -18,7 +19,9 @@ from fastapi.responses import FileResponse, JSONResponse
 from PIL import Image
 
 MODEL_ID = "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
-OUTPUT_DIR = os.path.abspath("./outputs")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+OUTPUT_DIR = os.path.join(BASE_DIR, "outputs")
+ENHANCE_SCRIPT = os.path.join(BASE_DIR, "enhance.sh")
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 app = FastAPI(title="Local Wan 2.2 I2V Server")
@@ -48,6 +51,7 @@ def round_to_16(val: int) -> int:
 
 @app.post("/animate")
 def animate_image(
+    enhance: bool = False,  # Query-параметр в URL: /animate?enhance=true
     image: Optional[UploadFile] = File(None),
     image_path: Optional[str] = Form(None),
     prompt: str = Form("Smooth natural motion, cinematic lighting, high detail"),
@@ -62,6 +66,9 @@ def animate_image(
 ):
     if image is None and not image_path:
         raise HTTPException(status_code=400, detail="Передайте файл image или путь image_path")
+
+    if enhance and not os.path.isfile(ENHANCE_SCRIPT):
+        raise HTTPException(status_code=500, detail=f"Скрипт постобработки не найден: {ENHANCE_SCRIPT}")
 
     if image is not None:
         raw_bytes = image.file.read()
@@ -98,14 +105,36 @@ def animate_image(
                 generator=generator,
             ).frames[0]
 
-        out_name = f"{uuid.uuid4().hex}.mp4"
-        out_path = os.path.join(OUTPUT_DIR, out_name)
-        export_to_video(frames, out_path, fps=fps)
+        file_id = uuid.uuid4().hex
+        raw_name = f"{file_id}.mp4"
+        raw_path = os.path.join(OUTPUT_DIR, raw_name)
+        export_to_video(frames, raw_path, fps=fps)
 
+        # Освобождаем кэш CUDA перед запуском Vulkan (RealESRGAN + RIFE)
         gc.collect()
         torch.cuda.empty_cache()
-        return FileResponse(out_path, media_type="video/mp4", filename=out_name)
 
+        if enhance:
+            final_name = f"{file_id}_hd32fps.mp4"
+            final_path = os.path.join(OUTPUT_DIR, final_name)
+            try:
+                subprocess.run(
+                    ["bash", ENHANCE_SCRIPT, raw_path, final_path],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+            except subprocess.CalledProcessError as e:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Ошибка enhance.sh: {e.stderr or e.stdout}",
+                )
+            return FileResponse(final_path, media_type="video/mp4", filename=final_name)
+
+        return FileResponse(raw_path, media_type="video/mp4", filename=raw_name)
+
+    except HTTPException:
+        raise
     except Exception as exc:
         gc.collect()
         torch.cuda.empty_cache()
@@ -132,6 +161,7 @@ def health():
         "status": "ok",
         "model_loaded": pipe is not None,
         "busy": gpu_lock.locked(),
+        "enhance_available": os.path.isfile(ENHANCE_SCRIPT),
     }
 
 
