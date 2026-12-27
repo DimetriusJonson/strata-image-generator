@@ -18,12 +18,13 @@
    чистятся по TTL при старте прокси.
 
 2. Сервис преобразования изображения в видео (бывший video_server.py):
-   POST /animate (Wan-AI/Wan2.2-TI2V-5B), POST /unload, GET /health.
+   POST /animate (Wan-AI/Wan2.2-TI2V-5B), POST /enhance (улучшение
+   готового видео через enhance.sh), POST /unload, GET /health.
    torch/diffusers импортируются по требованию, поэтому прокси edits
    работает без установленных видео-зависимостей (см.
-   video_server_install.txt). Эндпоинты /animate, /unload, /health
-   должны быть зарегистрированы до catch-all reverse-proxy внизу,
-   иначе их перехватит прокси к Strata.
+   video_server_install.txt). Эндпоинты /animate, /enhance, /unload,
+   /health должны быть зарегистрированы до catch-all reverse-proxy
+   внизу, иначе их перехватит прокси к Strata.
 """
 import asyncio
 import base64
@@ -236,7 +237,8 @@ async def image_edits(request: Request):
 
 
 # ---------------------------------------------------------------------------
-# Видео-сервис: преобразование изображения в видео (Wan 2.2 I2V).
+# Видео-сервис: преобразование изображения в видео (Wan 2.2 I2V) и
+# улучшение качества готового видео (RealESRGAN + RIFE через enhance.sh).
 # Эндпоинты зарегистрированы до catch-all reverse-proxy ниже, поэтому
 # их перехватывает локальный обработчик, а не прокси к Strata.
 # ---------------------------------------------------------------------------
@@ -389,6 +391,68 @@ def animate_image(
         gc.collect()
         torch.cuda.empty_cache()
         raise HTTPException(status_code=500, detail=str(exc))
+    finally:
+        gpu_lock.release()
+
+
+@app.post("/enhance")
+def enhance_video(
+    video: Optional[UploadFile] = File(None),
+    video_path: Optional[str] = Form(None),
+):
+    """Улучшение качества готового видео (RealESRGAN 4x + RIFE v4.6 → 32 fps).
+
+    Тот же конвейер постобработки, что и /animate?enhance=true, но без
+    генерации: принимает уже готовое видео (файлом или путём). torch не
+    нужен — работают только ffmpeg и ncnn-vulkan из enhance.sh.
+    """
+    if video is None and not video_path:
+        raise HTTPException(status_code=400, detail="Передайте файл video или путь video_path")
+
+    if not os.path.isfile(ENHANCE_SCRIPT):
+        raise HTTPException(status_code=500, detail=f"Скрипт постобработки не найден: {ENHANCE_SCRIPT}")
+
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+    if video is not None:
+        file_id = uuid.uuid4().hex
+        raw_path = os.path.join(OUTPUT_DIR, f"{file_id}.mp4")
+        with open(raw_path, "wb") as f:
+            f.write(video.file.read())
+    else:
+        if not os.path.exists(video_path):
+            raise HTTPException(status_code=404, detail=f"Файл не найден: {video_path}")
+        file_id = uuid.uuid4().hex
+        raw_path = video_path
+
+    #gpu_lock сериализует обработку: enhance.sh грузит Vulkan-GPU, поэтому
+    #одновременно с генерацией Wan-видео её не запускаем.
+    if not gpu_lock.acquire(blocking=False):
+        raise HTTPException(status_code=429, detail="GPU занят другой обработкой видео")
+
+    try:
+        cleanup_old_outputs()
+        final_name = f"{file_id}_hd32fps.mp4"
+        final_path = os.path.join(OUTPUT_DIR, final_name)
+        try:
+            subprocess.run(
+                ["bash", ENHANCE_SCRIPT, raw_path, final_path],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except subprocess.CalledProcessError as e:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Ошибка enhance.sh: {e.stderr or e.stdout}",
+            )
+        finally:
+            # Удаляем загруженный исходник (как в /animate?enhance=true);
+            # файлы по video_path не трогаем — это вход пользователя.
+            if video is not None and os.path.exists(raw_path):
+                os.remove(raw_path)
+
+        return FileResponse(final_path, media_type="video/mp4", filename=final_name)
     finally:
         gpu_lock.release()
 
