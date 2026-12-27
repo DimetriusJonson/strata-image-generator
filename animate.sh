@@ -1,4 +1,13 @@
 #!/usr/bin/env bash
+
+# ПРИМЕР вызова с промтом для 
+# 1) Застенчивая или легкая ухмылка:
+# animate.sh /mnt/d/photo.jpg --negative-prompt "distorted face, deformed teeth, creepy smile, morphing, unnatural expression, blurry, static, frozen face, low quality" "A subtle, shy smile slowly spreads across the person's face, lips curving upward softly, natural blinking."
+# 2) Широкая, радостная улыбка:
+# animate.sh /mnt/d/photo.jpg --negative-prompt "distorted face, deformed teeth, creepy smile, morphing, unnatural expression, blurry, static, frozen face, low quality" "The character's expression transitions from neutral to a broad, joyful smile, showing teeth, looking at the camera, realistic skin texture."
+# 3) Мягкая, естественная улыбка:
+# animate.sh /mnt/d/photo.jpg --negative-prompt "distorted face, deformed teeth, creepy smile, morphing, unnatural expression, blurry, static, frozen face, low quality" "The person slowly breaks into a warm, gentle smile, eyes crinkling slightly, natural facial movement, subtle head motion."
+
 set -euo pipefail
 
 SERVER_URL="http://shzai:8095"
