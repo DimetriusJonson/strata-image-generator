@@ -3,6 +3,7 @@ set -euo pipefail
 
 SERVER_URL="http://shzai:8095"
 ENHANCE="false"
+NEGATIVE_PROMPT=""
 POSITIONAL=()
 
 # Разбор флагов и позиционных аргументов
@@ -12,9 +13,17 @@ while [[ $# -gt 0 ]]; do
             ENHANCE="true"
             shift
             ;;
+        --negative-prompt|-np)
+            if [[ $# -lt 2 || -z "${2:-}" ]]; then
+                echo "Ошибка: после --negative-prompt укажите текст."
+                exit 1
+            fi
+            NEGATIVE_PROMPT="$2"
+            shift 2
+            ;;
         -h|--help)
-            echo "Использование: $0 [--enhance] <путь_к_картинке> [промпт] [выходной_файл.mp4]"
-            echo "Пример:        $0 --enhance input.png \"Gentle wind, cinematic camera\" output.mp4"
+            echo "Использование: $0 [--enhance] [--negative-prompt TEXT] <путь_к_картинке> [промпт] [выходной_файл.mp4]"
+            echo "Пример:        $0 --enhance --negative-prompt 'text, watermark' input.png \"Gentle wind\" output.mp4"
             exit 0
             ;;
         *)
@@ -49,13 +58,20 @@ fi
 
 echo "Отправка '$IMAGE_PATH' на $SERVER_URL/animate?enhance=$ENHANCE ..."
 
-HTTP_CODE=$(curl -s -S -w "%{http_code}" -X POST "$SERVER_URL/animate?enhance=$ENHANCE" \
-    -F "image=@${IMAGE_PATH}" \
-    -F "prompt=${PROMPT}" \
-    -F "num_frames=49" \
-    -F "steps=25" \
-    -F "fps=16" \
-    -o "$OUTPUT_PATH")
+CURL_ARGS=(
+    -s -S -w "%{http_code}" -X POST "$SERVER_URL/animate?enhance=$ENHANCE"
+    -F "image=@${IMAGE_PATH}"
+    -F "prompt=${PROMPT}"
+    -F "num_frames=49"
+    -F "steps=25"
+    -F "fps=16"
+    -o "$OUTPUT_PATH"
+)
+if [[ -n "$NEGATIVE_PROMPT" ]]; then
+    CURL_ARGS+=(-F "negative_prompt=${NEGATIVE_PROMPT}")
+fi
+
+HTTP_CODE=$(curl "${CURL_ARGS[@]}")
 
 if [[ "$HTTP_CODE" -ne 200 ]]; then
     echo "Ошибка сервера (HTTP $HTTP_CODE):"
