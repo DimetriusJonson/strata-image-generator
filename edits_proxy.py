@@ -31,6 +31,7 @@ import base64
 import gc
 import io
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -281,6 +282,52 @@ def round_to_16(val: int) -> int:
     return max(16, (val // 16) * 16)
 
 
+# Бюджет пикселей при автоматическом выборе размера для /animate
+# (равен площади дефолтных 832x480, чтобы не превысить VRAM).
+VIDEO_PIXEL_BUDGET = 832 * 480
+
+
+def compute_animate_size(
+    src_w: int, src_h: int, width: Optional[int], height: Optional[int]
+) -> tuple[int, int]:
+    """Размер видео для /animate с сохранением пропорций исходного изображения.
+
+    - Ни width, ни height не переданы: размер подбирается по пропорциям
+      картинки в пределах бюджета пикселей (VIDEO_PIXEL_BUDGET); стороны
+      кратны 16 (требование VAE Wan).
+    - Передана хотя бы одна сторона: она используется как есть (округляется
+      до кратного 16), вторая выводится из пропорций картинки.
+    """
+    if width is None and height is None:
+        scale = math.sqrt(VIDEO_PIXEL_BUDGET / (src_w * src_h))
+        return (
+            max(16, round(src_w * scale / 16) * 16),
+            max(16, round(src_h * scale / 16) * 16),
+        )
+    if width is None:
+        width = round(height * src_w / src_h)
+    if height is None:
+        height = round(width * src_h / src_w)
+    return round_to_16(width), round_to_16(height)
+
+
+def center_crop_to_aspect(img, target_w: int, target_h: int):
+    """Центральная обрезка изображения под целевые пропорции, чтобы ресайз
+    не растягивал содержимое."""
+    src_w, src_h = img.size
+    src_ratio = src_w / src_h
+    target_ratio = target_w / target_h
+    if abs(src_ratio - target_ratio) < 1e-3:
+        return img
+    if src_ratio > target_ratio:
+        new_w = round(src_h * target_ratio)
+        left = (src_w - new_w) // 2
+        return img.crop((left, 0, left + new_w, src_h))
+    new_h = round(src_w / target_ratio)
+    top = (src_h - new_h) // 2
+    return img.crop((0, top, src_w, top + new_h))
+
+
 @app.post("/animate")
 def animate_image(
     enhance: bool = False,
@@ -288,8 +335,8 @@ def animate_image(
     image_path: Optional[str] = Form(None),
     prompt: str = Form("Smooth natural motion, cinematic lighting, high detail"),
     negative_prompt: str = Form("blurry, distorted, morphing, low quality, artifacts, static"),
-    width: int = Form(832),
-    height: int = Form(480),
+    width: Optional[int] = Form(None),
+    height: Optional[int] = Form(None),
     num_frames: int = Form(49),
     steps: int = Form(25),
     guidance_scale: float = Form(5.0),
@@ -324,8 +371,11 @@ def animate_image(
             raise HTTPException(status_code=404, detail=f"Файл не найден: {image_path}")
         pil_img = load_image(image_path).convert("RGB")
 
-    w = round_to_16(width)
-    h = round_to_16(height)
+    # Сохраняем пропорции картинки: размер выбирается по пропорциям
+    # изображения (если width/height не заданы) либо картинка центрально
+    # обрезается под заданные пропорции — содержимое не растягивается.
+    w, h = compute_animate_size(pil_img.width, pil_img.height, width, height)
+    pil_img = center_crop_to_aspect(pil_img, w, h)
     pil_img = pil_img.resize((w, h), Image.Resampling.LANCZOS)
 
     if not gpu_lock.acquire(blocking=False):

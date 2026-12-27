@@ -52,8 +52,6 @@ echo "Отправка '$IMAGE_PATH' на $SERVER_URL/animate?enhance=$ENHANCE .
 HTTP_CODE=$(curl -s -S -w "%{http_code}" -X POST "$SERVER_URL/animate?enhance=$ENHANCE" \
     -F "image=@${IMAGE_PATH}" \
     -F "prompt=${PROMPT}" \
-    -F "width=832" \
-    -F "height=480" \
     -F "num_frames=49" \
     -F "steps=25" \
     -F "fps=16" \
