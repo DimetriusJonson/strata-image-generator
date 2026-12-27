@@ -1,3 +1,5 @@
+# Зависимости видео-сервиса (/animate) в edits_proxy.py:
+# установите их в то окружение, из которого запускается edits_proxy.py.
 sudo apt update && sudo apt install -y python3-venv python3-pip ffmpeg
 mkdir -p ~/wan-i2v && cd ~/wan-i2v
 python3 -m venv .venv

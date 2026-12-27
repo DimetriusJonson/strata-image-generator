@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SERVER_URL="http://shzai:8096"
+SERVER_URL="http://shzai:8095"
 ENHANCE="false"
 POSITIONAL=()
 

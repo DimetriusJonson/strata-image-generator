@@ -1,10 +1,12 @@
 # AGENTS.md
 
-Мини-проект из двух Python-скриптов, добавляющих OpenAI-совместимый `/v1/images/edits` поверх Strata (без зависимостей/манифеста: нужны `fastapi`, `httpx`, `uvicorn`).
+Мини-проект: `edits_proxy.py` (OpenAI-совместимый прокси `/v1/images/edits` поверх Strata + локальный сервис «изображение → видео») и `sd-cli-wrapper.py`. Без зависимостей/манифеста: прокси нужны `fastapi`, `httpx`, `uvicorn` (для multipart-запросов также `python-multipart`); видео-сервису дополнительно нужны `torch`, `diffusers`, `Pillow` — они импортируются по требованию (см. ниже).
 
 ## Назначение
 
 Скрипты позволяют редактировать изображения по HTTP-эндпоинту: запрос приходит на `edits_proxy.py`, который запускает утилиту `sd-cli` через `sd-cli-wrapper.py` с приложенным исходным изображением и возвращает результат в формате OpenAI Images API.
+
+`edits_proxy.py` также hostит сервис преобразования изображения в видео (бывший отдельный `video_server.py`): `POST /animate` анимирует картинку моделью Wan 2.2 и возвращает mp4.
 
 Пример вызова:
 
@@ -28,7 +30,11 @@ curl --request POST \
 ## Как это работает (неочевидно)
 
 - Связка работает только через обмен файлом `/tmp/strata_edit_meta.json` на **одной машине**: `edits_proxy.py` пишет туда пути к входным изображениям (`image_paths`, плюс `image_path` первого для совместимости) и флаг, `sd-cli-wrapper.py` читает и удаляет его, добавляя аргументы к реальному `sd-cli`.
-- `edits_proxy.py` (порт 8095) — reverse-proxy к upstream `http://127.0.0.1:8080` (Strata API). Перехватывает только `POST /v1/images/edits`, конвертируя его в `POST /v1/images/generations`; всё остальное прозрачно проксируется.
+- `edits_proxy.py` (порт 8095) — reverse-proxy к upstream `http://127.0.0.1:8080` (Strata API). Перехватывает `POST /v1/images/edits`, конвертируя его в `POST /v1/images/generations`, а также маршруты видео-сервиса; всё остальное прозрачно проксируется.
+- Видео-маршруты (`POST /animate`, `POST /unload`, `GET /health`) зарегистрированы в приложении **до** catch-all прокси `/{path:path}`, поэтому FastAPI обрабатывает их локально (в частности `GET /health` теперь отдаёт статус видео-модели, а не проксируется в Strata).
+- `torch`/`diffusers`/`PIL` импортируются внутри обработчиков (по требованию): прокси edits работает без видео-зависимостей, а `/animate` без них возвращает 503 с подсказкой. `PYTORCH_ALLOC_CONF=expandable_segments:True` выставляется при загрузке модуля — до первого импорта torch.
+- Модель Wan (`Wan-AI/Wan2.2-TI2V-5B-Diffusers`) грузится по требованию с послойным CPU-оффлоадом; генерации видео сериализованы `gpu_lock` (параллельный запрос получает 429). `/animate` — синхронный endpoint, поэтому FastAPI выполняет его в thread pool и не блокирует асинхронный прокси.
+- Результаты сохраняются в `./outputs/` (TTL 24 часа, очистка на каждом `/animate`); `?enhance=true` дополнительно прогоняет `enhance.sh` (RealESRGAN + RIFE через Vulkan) и возвращает `*_hd32fps.mp4`. `/unload` выгружает модель из VRAM.
 - `sd-cli-wrapper.py` вызывает жёстко зашитый `REAL_SD_CLI = /home/shtirliz/Strata/terminal/engine-image/sd-cli` и подставляет `LD_LIBRARY_PATH=/usr/lib64:/usr/lib`.
 - Флаг изображения задаётся `DEFAULT_IMG_FLAG = "-r"` в `edits_proxy.py` (для других моделей sd.cpp может понадобиться `-i`/`--init-img`; `strength` пробрасывается только с `-i`/`--init-img`).
 - Правки изображений сериализованы через `edit_lock` — одновременно выполняется только один edit (это осознанно, не «баг»).
@@ -42,5 +48,7 @@ uvicorn edits_proxy:app --host 0.0.0.0 --port 8095   # или python3 edits_prox
 ```
 
 Тест: `curl -F image=@in.png -F prompt="..." http://127.0.0.1:8095/v1/images/edits` (для нескольких изображений повторите `-F image=@...`).
+
+Тест видео: `./animate.sh in.png "промпт"` или `curl -F image=@in.png -F prompt="..." 'http://127.0.0.1:8095/animate?enhance=true'`. Видео-сервису нужны `torch`/`diffusers` в том окружении, из которого запускается прокси — установка в `video_server_install.txt`.
 
 Тестов, CI, линтеров и сборочных конфигов нет.

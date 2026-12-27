@@ -1,32 +1,51 @@
 #!/usr/bin/env python3
-"""Прокси для endpoint /v1/images/edits с сохранением метаданных на диск.
+"""Прокси для endpoint /v1/images/edits + локальный сервис image-to-video.
 
-Скрипт служит для проксирования endpoint /v1/images/edits в Strata
-upstream: сохраняет метаданные изображений (пути к файлам, флаг,
-strength) в /tmp/strata_edit_meta.json, которые потом используются
-вторым скриптом (sd-cli-wrapper.py) при запуске sd-cli.
-Поддерживает несколько изображений: в JSON — список в поле `image`,
-в multipart — повторные поля `image` (-F image=@a.png -F image=@b.png).
+Скрипт совмещает две роли на одном порту (8095):
 
-Входные изображения кладутся в постоянный staging-каталог
-(/tmp/strata_edits_staging/<uuid>/) и НЕ удаляются после ответа:
-Strata может обрабатывать задачи асинхронно, и sd-cli-wrapper
-запускается уже после ответа прокси. Метафайл и потреблённые
-изображения удаляет sd-cli-wrapper; протухшие staging-каталоги
-чистятся по TTL при старте прокси.
+1. Прокси endpoint /v1/images/edits в Strata upstream: сохраняет
+   метаданные изображений (пути к файлам, флаг, strength) в
+   /tmp/strata_edit_meta.json, которые потом используются вторым
+   скриптом (sd-cli-wrapper.py) при запуске sd-cli.
+   Поддерживает несколько изображений: в JSON — список в поле `image`,
+   в multipart — повторные поля `image` (-F image=@a.png -F image=@b.png).
+
+   Входные изображения кладутся в постоянный staging-каталог
+   (/tmp/strata_edits_staging/<uuid>/) и НЕ удаляются после ответа:
+   Strata может обрабатывать задачи асинхронно, и sd-cli-wrapper
+   запускается уже после ответа прокси. Метафайл и потреблённые
+   изображения удаляет sd-cli-wrapper; протухшие staging-каталоги
+   чистятся по TTL при старте прокси.
+
+2. Сервис преобразования изображения в видео (бывший video_server.py):
+   POST /animate (Wan-AI/Wan2.2-TI2V-5B), POST /unload, GET /health.
+   torch/diffusers импортируются по требованию, поэтому прокси edits
+   работает без установленных видео-зависимостей (см.
+   video_server_install.txt). Эндпоинты /animate, /unload, /health
+   должны быть зарегистрированы до catch-all reverse-proxy внизу,
+   иначе их перехватит прокси к Strata.
 """
 import asyncio
 import base64
+import gc
+import io
 import json
 import os
 import shutil
+import subprocess
+import threading
 import time
 import uuid
+from typing import Optional
 
-from fastapi import FastAPI, Request, HTTPException
-from fastapi.responses import Response, StreamingResponse
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 import httpx
 import uvicorn
+
+# Настраиваем аллокатор PyTorch до импорта torch (torch импортируется
+# по требованию, при первом запросе /animate), чтобы избежать фрагментации.
+os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 
 STRATA_UPSTREAM = "http://127.0.0.1:8080"
 EDIT_META_PATH = "/tmp/strata_edit_meta.json"
@@ -38,8 +57,17 @@ PROXY_PORT = 8095
 # Если для Qwen-Image-2.1-Turbo в вашем sd-cli использовался "-i" или "--init-img" вместо "-r", поменяйте здесь:
 DEFAULT_IMG_FLAG = "-r"
 
-app = FastAPI()
+# Видео-сервис: преобразование изображения в видео
+VIDEO_MODEL_ID = "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+OUTPUT_DIR = os.path.join(BASE_DIR, "outputs")
+ENHANCE_SCRIPT = os.path.join(BASE_DIR, "enhance.sh")
+VIDEO_FILE_TTL_SECONDS = 24 * 3600  # Хранить файлы в outputs/ не дольше 24 часов
+
+app = FastAPI(title="Strata edits proxy + Wan I2V")
 edit_lock = asyncio.Lock()
+video_pipe = None  # WanImageToVideoPipeline, загружается по требованию
+gpu_lock = threading.Lock()
 
 
 def decode_base64_image(data_str: str) -> bytes:
@@ -205,6 +233,188 @@ async def image_edits(request: Request):
             status_code=resp.status_code,
             media_type=resp.headers.get("content-type", "application/json"),
         )
+
+
+# ---------------------------------------------------------------------------
+# Видео-сервис: преобразование изображения в видео (Wan 2.2 I2V).
+# Эндпоинты зарегистрированы до catch-all reverse-proxy ниже, поэтому
+# их перехватывает локальный обработчик, а не прокси к Strata.
+# ---------------------------------------------------------------------------
+
+def cleanup_old_outputs() -> None:
+    now = time.time()
+    try:
+        entries = os.listdir(OUTPUT_DIR)
+    except OSError:
+        return
+    for name in entries:
+        path = os.path.join(OUTPUT_DIR, name)
+        try:
+            if os.path.isfile(path) and (now - os.path.getmtime(path)) > VIDEO_FILE_TTL_SECONDS:
+                os.remove(path)
+        except OSError:
+            pass
+
+
+def get_video_pipeline():
+    """Загружает Wan-пайплайн по требованию; torch/diffusers импортируются при первом вызове."""
+    global video_pipe
+    if video_pipe is None:
+        import torch
+        from diffusers import WanImageToVideoPipeline
+
+        loaded = WanImageToVideoPipeline.from_pretrained(
+            VIDEO_MODEL_ID,
+            torch_dtype=torch.bfloat16,
+        )
+        # Послойный оффлоад держит пиковое потребление VRAM в пределах 3-4 ГБ
+        loaded.enable_sequential_cpu_offload()
+        loaded.vae.enable_tiling()
+        loaded.vae.enable_slicing()
+        video_pipe = loaded
+    return video_pipe
+
+
+def round_to_16(val: int) -> int:
+    return max(16, (val // 16) * 16)
+
+
+@app.post("/animate")
+def animate_image(
+    enhance: bool = False,
+    image: Optional[UploadFile] = File(None),
+    image_path: Optional[str] = Form(None),
+    prompt: str = Form("Smooth natural motion, cinematic lighting, high detail"),
+    negative_prompt: str = Form("blurry, distorted, morphing, low quality, artifacts, static"),
+    width: int = Form(832),
+    height: int = Form(480),
+    num_frames: int = Form(49),
+    steps: int = Form(25),
+    guidance_scale: float = Form(5.0),
+    fps: int = Form(16),
+    seed: int = Form(-1),
+):
+    # Синхронный endpoint: FastAPI выполняет его в thread pool, поэтому
+    # долгий GPU-инференс не блокирует event loop (Proxy к Strata работает).
+    if image is None and not image_path:
+        raise HTTPException(status_code=400, detail="Передайте файл image или путь image_path")
+
+    if enhance and not os.path.isfile(ENHANCE_SCRIPT):
+        raise HTTPException(status_code=500, detail=f"Скрипт постобработки не найден: {ENHANCE_SCRIPT}")
+
+    try:
+        import torch
+        from diffusers.utils import export_to_video, load_image
+        from PIL import Image
+    except ImportError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Зависимости видео-сервиса не установлены ({exc}). См. video_server_install.txt",
+        )
+
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+    if image is not None:
+        raw_bytes = image.file.read()
+        pil_img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+    else:
+        if not os.path.exists(image_path):
+            raise HTTPException(status_code=404, detail=f"Файл не найден: {image_path}")
+        pil_img = load_image(image_path).convert("RGB")
+
+    w = round_to_16(width)
+    h = round_to_16(height)
+    pil_img = pil_img.resize((w, h), Image.Resampling.LANCZOS)
+
+    if not gpu_lock.acquire(blocking=False):
+        raise HTTPException(status_code=429, detail="GPU занят текущей генерацией видео")
+
+    try:
+        cleanup_old_outputs()
+        torch.cuda.empty_cache()
+        model = get_video_pipeline()
+        generator = None
+        if seed >= 0:
+            generator = torch.Generator(device="cpu").manual_seed(seed)
+
+        with torch.inference_mode():
+            frames = model(
+                image=pil_img,
+                prompt=prompt,
+                negative_prompt=negative_prompt,
+                height=h,
+                width=w,
+                num_frames=num_frames,
+                num_inference_steps=steps,
+                guidance_scale=guidance_scale,
+                generator=generator,
+            ).frames[0]
+
+        file_id = uuid.uuid4().hex
+        raw_name = f"{file_id}.mp4"
+        raw_path = os.path.join(OUTPUT_DIR, raw_name)
+        export_to_video(frames, raw_path, fps=fps)
+
+        # Освобождаем кэш CUDA перед запуском Vulkan (RealESRGAN + RIFE)
+        gc.collect()
+        torch.cuda.empty_cache()
+
+        if enhance:
+            final_name = f"{file_id}_hd32fps.mp4"
+            final_path = os.path.join(OUTPUT_DIR, final_name)
+            try:
+                subprocess.run(
+                    ["bash", ENHANCE_SCRIPT, raw_path, final_path],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+            except subprocess.CalledProcessError as e:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Ошибка enhance.sh: {e.stderr or e.stdout}",
+                )
+            finally:
+                # Удаляем исходный неулучшенный дубликат
+                if os.path.exists(raw_path):
+                    os.remove(raw_path)
+
+            return FileResponse(final_path, media_type="video/mp4", filename=final_name)
+
+        return FileResponse(raw_path, media_type="video/mp4", filename=raw_name)
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        gc.collect()
+        torch.cuda.empty_cache()
+        raise HTTPException(status_code=500, detail=str(exc))
+    finally:
+        gpu_lock.release()
+
+
+@app.post("/unload")
+def unload_video_model():
+    global video_pipe
+    with gpu_lock:
+        if video_pipe is not None:
+            import torch
+
+            del video_pipe
+            video_pipe = None
+            gc.collect()
+            torch.cuda.empty_cache()
+    return JSONResponse({"status": "unloaded"})
+
+
+@app.get("/health")
+def health():
+    return {
+        "status": "ok",
+        "model_loaded": video_pipe is not None,
+        "busy": gpu_lock.locked(),
+        "enhance_available": os.path.isfile(ENHANCE_SCRIPT),
+    }
 
 
 @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"])
